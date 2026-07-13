@@ -14,9 +14,7 @@ pub(crate) fn current_platform() -> &'static str {
 
 /// Check the orchestrator for a newer version and return it if available.
 /// Only triggers on upgrades (remote > local), never downgrades.
-pub(crate) async fn check_for_update(
-    orchestrator_url: &str,
-) -> anyhow::Result<Option<String>> {
+pub(crate) async fn check_for_update(orchestrator_url: &str) -> anyhow::Result<Option<String>> {
     let url = format!("{}/v1/version", orchestrator_url.trim_end_matches('/'));
     let resp: serde_json::Value = reqwest::get(&url).await?.json().await?;
 
@@ -94,7 +92,7 @@ pub(crate) async fn perform_update(orchestrator_url: &str) -> anyhow::Result<()>
     // is on a newer signing key than this host knows about, or (c) bit-rot
     // during transfer. All three should refuse the update; case (b) requires
     // a fresh reinstall via install.sh.
-    let pubkey = minisign_verify::PublicKey::decode(MINISIGN_PUBKEY)
+    let pubkey = minisign_verify::PublicKey::from_base64(MINISIGN_PUBKEY)
         .map_err(|e| anyhow::anyhow!("embedded MINISIGN_PUBKEY is invalid: {e}"))?;
     let signature = minisign_verify::Signature::decode(&sig_text)
         .map_err(|e| anyhow::anyhow!("malformed signature from orchestrator: {e}"))?;
@@ -136,4 +134,21 @@ pub(crate) async fn perform_update(orchestrator_url: &str) -> anyhow::Result<()>
 
     tracing::info!("update complete. restart to use the new version.");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::MINISIGN_PUBKEY;
+
+    #[test]
+    fn embedded_pubkey_parses() {
+        assert!(
+            minisign_verify::PublicKey::from_base64(MINISIGN_PUBKEY).is_ok(),
+            "MINISIGN_PUBKEY must be parseable by from_base64"
+        );
+        assert!(
+            minisign_verify::PublicKey::decode(MINISIGN_PUBKEY).is_err(),
+            "bare key must NOT parse via decode (two-line file format)"
+        );
+    }
 }

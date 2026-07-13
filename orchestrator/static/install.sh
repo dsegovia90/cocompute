@@ -9,12 +9,14 @@ BASE_URL="${COCOMPUTE_URL:-}"
 OLLAMA_URL=""
 OLLAMA_PORT=""
 INSTALL_DIR="$HOME/.cocompute"
+AUTO_UPDATE="${COCOMPUTE_AUTO_UPDATE:-true}"
 
 while [[ $# -gt 0 ]]; do
     case $1 in
         --token) TOKEN="$2"; shift 2 ;;
         --ollama-url) OLLAMA_URL="$2"; shift 2 ;;
         --ollama-port) OLLAMA_PORT="$2"; shift 2 ;;
+        --no-auto-update) AUTO_UPDATE="false"; shift ;;
         *) echo "Unknown option: $1"; exit 1 ;;
     esac
 done
@@ -110,6 +112,8 @@ install_launchd() {
     [ -n "$OLLAMA_PORT" ] && PLIST_EXTRA="$PLIST_EXTRA
         <string>--ollama-port</string>
         <string>$OLLAMA_PORT</string>"
+    [ "$AUTO_UPDATE" = "true" ] && PLIST_EXTRA="$PLIST_EXTRA
+        <string>--auto-update</string>"
 
     cat > "$PLIST" <<PLISTEOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -160,6 +164,7 @@ PLISTEOF
 EXTRA_ARGS=""
 [ -n "$OLLAMA_URL" ] && EXTRA_ARGS="$EXTRA_ARGS --ollama-url $OLLAMA_URL"
 [ -n "$OLLAMA_PORT" ] && EXTRA_ARGS="$EXTRA_ARGS --ollama-port $OLLAMA_PORT"
+[ "$AUTO_UPDATE" = "true" ] && EXTRA_ARGS="$EXTRA_ARGS --auto-update"
 
 # Main install flow
 echo ""
@@ -167,6 +172,7 @@ echo "cocompute host installer"
 echo "  Platform:      $PLATFORM"
 echo "  Orchestrator:  $ORCHESTRATOR"
 echo "  Install dir:   $INSTALL_DIR"
+echo "  Auto-update:   $AUTO_UPDATE"
 [ -n "$OLLAMA_URL" ] && echo "  Ollama URL:    $OLLAMA_URL"
 [ -n "$OLLAMA_PORT" ] && echo "  Ollama port:   $OLLAMA_PORT"
 echo ""

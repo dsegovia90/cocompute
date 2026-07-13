@@ -82,33 +82,7 @@ async fn main() -> anyhow::Result<()> {
     // Auto-update check on startup
     if args.auto_update {
         tracing::info!("checking for updates...");
-        match check_for_update(&orchestrator_url).await {
-            Ok(Some(new_version)) => {
-                let local = env!("CARGO_PKG_VERSION");
-                tracing::info!("update available: {local} → {new_version}. updating...");
-                match perform_update(&orchestrator_url).await {
-                    Ok(()) => {
-                        tracing::info!("update installed. restarting...");
-                        // Re-exec ourselves with the same args
-                        let exe = std::env::current_exe()?;
-                        let args: Vec<String> = std::env::args().collect();
-                        let err = exec::execvp(&exe, &args);
-                        anyhow::bail!("failed to restart after update: {err}");
-                    }
-                    Err(e) => {
-                        tracing::warn!(
-                            "auto-update failed: {e}. continuing with current version."
-                        );
-                    }
-                }
-            }
-            Ok(None) => {
-                tracing::info!("up to date ({})", env!("CARGO_PKG_VERSION"));
-            }
-            Err(e) => {
-                tracing::warn!("update check failed: {e}. continuing with current version.");
-            }
-        }
+        maybe_update_and_reexec(&orchestrator_url).await?;
     }
 
     let endpoint = iroh::Endpoint::builder(iroh::endpoint::presets::N0)
@@ -126,6 +100,9 @@ async fn main() -> anyhow::Result<()> {
     // Connect to orchestrator with reconnection loop
     let mut cached_id: Option<String> = args.orchestrator_id.clone();
     let mut setup_token: Option<String> = args.setup_token.clone();
+
+    const FAILURES_BEFORE_UPDATE_CHECK: u32 = 6;
+    let mut consecutive_failures: u32 = 0;
 
     loop {
         let orchestrator_id = match &cached_id {
@@ -151,17 +128,79 @@ async fn main() -> anyhow::Result<()> {
             }
         };
 
-        match connect_and_serve(&endpoint, &orchestrator_id, ollama.clone(), setup_token.take(), host_id.clone()).await {
+        let attempt_start = std::time::Instant::now();
+        match connect_and_serve(
+            &endpoint,
+            &orchestrator_id,
+            ollama.clone(),
+            setup_token.take(),
+            host_id.clone(),
+        )
+        .await
+        {
             Ok(()) => break,
             Err(e) => {
                 tracing::error!("disconnected from orchestrator: {e}");
                 cached_id = None;
+
+                if attempt_start.elapsed() >= std::time::Duration::from_secs(30) {
+                    consecutive_failures = 0;
+                } else {
+                    consecutive_failures += 1;
+                }
+
+                if args.auto_update
+                    && consecutive_failures > 0
+                    && consecutive_failures % FAILURES_BEFORE_UPDATE_CHECK == 0
+                {
+                    tracing::warn!(
+                        "{consecutive_failures} consecutive connection failures; checking for a host update"
+                    );
+                    maybe_update_and_reexec(&orchestrator_url).await?;
+                }
+
                 tracing::info!("reconnecting in 5 seconds...");
                 tokio::time::sleep(std::time::Duration::from_secs(5)).await;
             }
         }
     }
 
+    Ok(())
+}
+
+/// Check the orchestrator for a newer signed host binary and, if one exists,
+/// verify + install it and re-exec into it. Used on startup and mid-run after
+/// repeated connection failures, so a wire-breaking orchestrator upgrade the
+/// running binary can no longer talk to can still self-heal (the update path is
+/// plain HTTP, independent of the broken iroh transport). Returns Ok(()) when
+/// nothing was applied and the caller should keep running the current binary;
+/// on a successful update it re-execs and never returns.
+async fn maybe_update_and_reexec(orchestrator_url: &str) -> anyhow::Result<()> {
+    match check_for_update(orchestrator_url).await {
+        Ok(Some(new_version)) => {
+            let local = env!("CARGO_PKG_VERSION");
+            tracing::info!("update available: {local} -> {new_version}. updating...");
+            match perform_update(orchestrator_url).await {
+                Ok(()) => {
+                    tracing::info!("update installed. restarting...");
+                    // Re-exec ourselves with the same args.
+                    let exe = std::env::current_exe()?;
+                    let argv: Vec<String> = std::env::args().collect();
+                    let err = exec::execvp(&exe, &argv);
+                    anyhow::bail!("failed to restart after update: {err}");
+                }
+                Err(e) => {
+                    tracing::warn!("auto-update failed: {e}. continuing with current version.");
+                }
+            }
+        }
+        Ok(None) => {
+            tracing::info!("up to date ({})", env!("CARGO_PKG_VERSION"));
+        }
+        Err(e) => {
+            tracing::warn!("update check failed: {e}. continuing with current version.");
+        }
+    }
     Ok(())
 }
 
