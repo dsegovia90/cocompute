@@ -8,10 +8,9 @@ use crate::{db, error::AppError, AppState};
 
 /// Extract the current QUIC RTT from a connection's selected path.
 pub(crate) fn connection_rtt_ms(connection: &iroh::endpoint::Connection) -> Option<f64> {
-    let info = connection.to_info();
-    let path = info.selected_path()?;
-    let rtt = path.rtt()?;
-    Some(rtt.as_secs_f64() * 1000.0)
+    let paths = connection.paths();
+    let path = paths.iter().find(|p| p.is_selected())?;
+    Some(path.rtt().as_secs_f64() * 1000.0)
 }
 
 /// Send a request to a host using its stored connection.
