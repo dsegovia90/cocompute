@@ -1,17 +1,25 @@
+mod backend;
 mod connection;
 mod handlers;
 mod ollama;
+mod openai;
 mod update;
 
 use clap::Parser;
 use ollama_rs::Ollama;
 
+use backend::{Backend, BackendKind};
 use connection::{connect_and_serve, fetch_orchestrator_id};
+use openai::OpenAiClient;
 use update::{check_for_update, perform_update};
 
 #[derive(Parser, Debug)]
 #[command(name = "cocompute-host", version)]
 struct Args {
+    /// Which API the local model server speaks
+    #[arg(long, value_enum, default_value = "ollama", env = "COCOMPUTE_BACKEND")]
+    backend: BackendKind,
+
     /// Ollama server URL
     #[arg(long, default_value = "http://localhost", env = "OLLAMA_URL")]
     ollama_url: String,
@@ -19,6 +27,20 @@ struct Args {
     /// Ollama server port
     #[arg(long, default_value = "11434", env = "OLLAMA_PORT")]
     ollama_port: u16,
+
+    /// Base URL of an OpenAI-compatible server, including the version segment
+    /// (e.g. http://localhost:8080/v1). Required with --backend openai
+    #[arg(
+        long,
+        env = "COCOMPUTE_OPENAI_URL",
+        required_if_eq("backend", "openai")
+    )]
+    openai_url: Option<String>,
+
+    /// API key sent as a bearer token to the OpenAI-compatible server, if it needs one.
+    /// Prefer the environment variable so the key stays out of the process list
+    #[arg(long, env = "COCOMPUTE_OPENAI_API_KEY", hide_env_values = true)]
+    openai_api_key: Option<String>,
 
     /// Orchestrator HTTP URL for discovery (e.g. http://192.168.1.100:3000)
     #[arg(long, env = "COCOMPUTE_ORCHESTRATOR_URL")]
@@ -95,7 +117,7 @@ async fn main() -> anyhow::Result<()> {
     let host_id = load_or_create_host_id().await?;
     tracing::info!("host_id: {host_id}");
 
-    let ollama = Ollama::new(args.ollama_url.clone(), args.ollama_port);
+    let backend = build_backend(&args)?;
 
     // Connect to orchestrator with reconnection loop
     let mut cached_id: Option<String> = args.orchestrator_id.clone();
@@ -132,7 +154,7 @@ async fn main() -> anyhow::Result<()> {
         match connect_and_serve(
             &endpoint,
             &orchestrator_id,
-            ollama.clone(),
+            backend.clone(),
             setup_token.take(),
             host_id.clone(),
         )
@@ -166,6 +188,44 @@ async fn main() -> anyhow::Result<()> {
     }
 
     Ok(())
+}
+
+/// Build the model-server client selected by `--backend`.
+fn build_backend(args: &Args) -> anyhow::Result<Backend> {
+    match args.backend {
+        BackendKind::Ollama => {
+            tracing::info!(
+                "backend: Ollama at {}:{}",
+                args.ollama_url,
+                args.ollama_port
+            );
+            Ok(Backend::Ollama(Ollama::new(
+                args.ollama_url.clone(),
+                args.ollama_port,
+            )))
+        }
+        BackendKind::Openai => {
+            let url = args
+                .openai_url
+                .as_deref()
+                .ok_or_else(|| anyhow::anyhow!("--openai-url is required with --backend openai"))?;
+            let client = OpenAiClient::new(url, args.openai_api_key.clone());
+            tracing::info!(
+                "backend: OpenAI-compatible server at {} (api key {})",
+                client.base_url(),
+                if args
+                    .openai_api_key
+                    .as_deref()
+                    .is_some_and(|k| !k.trim().is_empty())
+                {
+                    "set"
+                } else {
+                    "not set"
+                }
+            );
+            Ok(Backend::OpenAi(client))
+        }
+    }
 }
 
 /// Check the orchestrator for a newer signed host binary and, if one exists,

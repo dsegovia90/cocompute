@@ -75,7 +75,7 @@ fn SignupPage(error: Option<String>, turnstile_site_key: Option<String>) -> impl
                             r#type="text"
                             name="gpu"
                             placeholder="e.g. RTX 3090, M2 Max, Radeon 7900..."
-                            hint="Optional, anything Ollama runs on works"
+                            hint="Optional, anything that runs a local model works"
                         />
 
                         // Turnstile widget (renders only when site_key is configured)

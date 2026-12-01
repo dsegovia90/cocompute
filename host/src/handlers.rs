@@ -16,11 +16,12 @@ use ollama_rs::{
     },
 };
 
+use crate::backend::Backend;
 use crate::ollama::{convert_messages, convert_tool_calls, convert_tools, ollama_model_name};
 
 /// Dispatch a single inference stream received from the orchestrator.
 pub(crate) async fn handle_inference_stream(
-    ollama: Ollama,
+    backend: Backend,
     mut send: iroh::endpoint::SendStream,
     recv: iroh::endpoint::RecvStream,
 ) -> anyhow::Result<()> {
@@ -29,17 +30,26 @@ pub(crate) async fn handle_inference_stream(
     match request {
         Request::Embeddings(req) => {
             tracing::info!("embeddings request for model: {}", req.model);
-            let response = handle_embeddings(&ollama, req).await?;
+            let response = match &backend {
+                Backend::Ollama(ollama) => handle_embeddings(ollama, req).await?,
+                Backend::OpenAi(client) => client.embeddings(req).await?,
+            };
             write_p2p(send, response).await?;
         }
         Request::Chat(req) if req.stream => {
             tracing::info!("streaming chat request for model: {}", req.model);
-            handle_chat_stream(&ollama, req, &mut send).await?;
+            match &backend {
+                Backend::Ollama(ollama) => handle_chat_stream(ollama, req, &mut send).await?,
+                Backend::OpenAi(client) => client.chat_stream(req, &mut send).await?,
+            }
             send.finish()?;
         }
         Request::Chat(req) => {
             tracing::info!("chat request for model: {}", req.model);
-            let response = handle_chat(&ollama, req).await?;
+            let response = match &backend {
+                Backend::Ollama(ollama) => handle_chat(ollama, req).await?,
+                Backend::OpenAi(client) => client.chat(req).await?,
+            };
             write_p2p(send, response).await?;
         }
         Request::Registry(req) => {
@@ -80,7 +90,11 @@ pub(crate) async fn handle_chat(ollama: &Ollama, req: ChatRequest) -> anyhow::Re
     let mut request = ChatMessageRequest::new(ollama_model_name(&req.model), messages);
 
     let think = req.think.unwrap_or(false);
-    request = request.think(if think { ThinkType::True } else { ThinkType::False });
+    request = request.think(if think {
+        ThinkType::True
+    } else {
+        ThinkType::False
+    });
 
     if !req.tools.is_empty() {
         tracing::info!("forwarding {} tool definitions to Ollama", req.tools.len());
@@ -147,7 +161,11 @@ pub(crate) async fn handle_chat_stream(
     let mut request = ChatMessageRequest::new(ollama_model_name(&req.model), messages);
 
     let think = req.think.unwrap_or(false);
-    request = request.think(if think { ThinkType::True } else { ThinkType::False });
+    request = request.think(if think {
+        ThinkType::True
+    } else {
+        ThinkType::False
+    });
 
     let has_tools = !req.tools.is_empty();
 
@@ -227,8 +245,7 @@ pub(crate) async fn handle_chat_stream(
                         if !thinking.is_empty() {
                             chunk_count += 1;
                             tracing::debug!("streaming thinking chunk #{chunk_count}");
-                            write_frame(send, ChatStreamFrame::Thinking(thinking.clone()))
-                                .await?;
+                            write_frame(send, ChatStreamFrame::Thinking(thinking.clone())).await?;
                         }
                     }
 
