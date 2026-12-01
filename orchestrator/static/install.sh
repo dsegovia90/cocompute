@@ -8,6 +8,10 @@ TOKEN=""
 BASE_URL="${COCOMPUTE_URL:-}"
 OLLAMA_URL=""
 OLLAMA_PORT=""
+# Serve an OpenAI-compatible server (llama.cpp, vLLM, LM Studio, Radiance, ...) instead of Ollama.
+BACKEND=""
+OPENAI_URL=""
+OPENAI_API_KEY="${COCOMPUTE_OPENAI_API_KEY:-}"
 INSTALL_DIR="$HOME/.cocompute"
 AUTO_UPDATE="${COCOMPUTE_AUTO_UPDATE:-true}"
 
@@ -16,6 +20,9 @@ while [[ $# -gt 0 ]]; do
         --token) TOKEN="$2"; shift 2 ;;
         --ollama-url) OLLAMA_URL="$2"; shift 2 ;;
         --ollama-port) OLLAMA_PORT="$2"; shift 2 ;;
+        --backend) BACKEND="$2"; shift 2 ;;
+        --openai-url) OPENAI_URL="$2"; shift 2 ;;
+        --openai-api-key) OPENAI_API_KEY="$2"; shift 2 ;;
         --no-auto-update) AUTO_UPDATE="false"; shift ;;
         *) echo "Unknown option: $1"; exit 1 ;;
     esac
@@ -25,6 +32,21 @@ if [ -z "$TOKEN" ]; then
     echo "Usage: curl -sSf <url>/install.sh | bash -s -- --token TOKEN"
     exit 1
 fi
+
+# --openai-url implies the OpenAI-compatible backend.
+if [ -z "$BACKEND" ] && [ -n "$OPENAI_URL" ]; then
+    BACKEND="openai"
+fi
+case "$BACKEND" in
+    ""|ollama) ;;
+    openai)
+        if [ -z "$OPENAI_URL" ]; then
+            echo "Error: --backend openai needs --openai-url (e.g. http://localhost:8080/v1)"
+            exit 1
+        fi
+        ;;
+    *) echo "Error: unknown backend '$BACKEND' (use ollama or openai)"; exit 1 ;;
+esac
 
 if [ -z "$BASE_URL" ]; then
     echo "Error: BASE_URL not set. Fetch this script from the orchestrator: curl -sSf <url>/install.sh"
@@ -72,6 +94,7 @@ ExecStart=$INSTALL_DIR/cocompute-host --orchestrator-url $BASE_URL --setup-token
 Restart=always
 RestartSec=5
 Environment=RUST_LOG=info
+EnvironmentFile=-$INSTALL_DIR/backend.env
 
 [Install]
 WantedBy=default.target
@@ -112,8 +135,23 @@ install_launchd() {
     [ -n "$OLLAMA_PORT" ] && PLIST_EXTRA="$PLIST_EXTRA
         <string>--ollama-port</string>
         <string>$OLLAMA_PORT</string>"
+    [ "$BACKEND" = "openai" ] && PLIST_EXTRA="$PLIST_EXTRA
+        <string>--backend</string>
+        <string>openai</string>
+        <string>--openai-url</string>
+        <string>$OPENAI_URL</string>"
     [ "$AUTO_UPDATE" = "true" ] && PLIST_EXTRA="$PLIST_EXTRA
         <string>--auto-update</string>"
+
+    # The backend key goes in the environment, not the argument list.
+    local PLIST_ENV=""
+    [ "$BACKEND" = "openai" ] && [ -n "$OPENAI_API_KEY" ] && PLIST_ENV="
+        <key>COCOMPUTE_OPENAI_API_KEY</key>
+        <string>$OPENAI_API_KEY</string>"
+
+    # The plist can hold the backend key, so keep it private to this user.
+    : > "$PLIST"
+    chmod 600 "$PLIST"
 
     cat > "$PLIST" <<PLISTEOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -141,7 +179,7 @@ install_launchd() {
     <key>EnvironmentVariables</key>
     <dict>
         <key>RUST_LOG</key>
-        <string>info</string>
+        <string>info</string>$PLIST_ENV
     </dict>
 </dict>
 </plist>
@@ -164,6 +202,7 @@ PLISTEOF
 EXTRA_ARGS=""
 [ -n "$OLLAMA_URL" ] && EXTRA_ARGS="$EXTRA_ARGS --ollama-url $OLLAMA_URL"
 [ -n "$OLLAMA_PORT" ] && EXTRA_ARGS="$EXTRA_ARGS --ollama-port $OLLAMA_PORT"
+[ "$BACKEND" = "openai" ] && EXTRA_ARGS="$EXTRA_ARGS --backend openai --openai-url $OPENAI_URL"
 [ "$AUTO_UPDATE" = "true" ] && EXTRA_ARGS="$EXTRA_ARGS --auto-update"
 
 # Main install flow
@@ -175,6 +214,8 @@ echo "  Install dir:   $INSTALL_DIR"
 echo "  Auto-update:   $AUTO_UPDATE"
 [ -n "$OLLAMA_URL" ] && echo "  Ollama URL:    $OLLAMA_URL"
 [ -n "$OLLAMA_PORT" ] && echo "  Ollama port:   $OLLAMA_PORT"
+[ "$BACKEND" = "openai" ] && echo "  Backend:       OpenAI-compatible server at $OPENAI_URL"
+[ "$BACKEND" = "openai" ] && [ -n "$OPENAI_API_KEY" ] && echo "  Backend key:   set"
 echo ""
 
 mkdir -p "$INSTALL_DIR"
@@ -232,6 +273,14 @@ orchestrator_url = "$BASE_URL"
 setup_token = "$TOKEN"
 CONFEOF
 echo "  Config written to $INSTALL_DIR/config.toml"
+
+# The backend key is read from the environment so it stays out of the process list.
+if [ "$BACKEND" = "openai" ] && [ -n "$OPENAI_API_KEY" ]; then
+    (umask 077 && printf 'COCOMPUTE_OPENAI_API_KEY=%s\n' "$OPENAI_API_KEY" > "$INSTALL_DIR/backend.env")
+    echo "  Backend key written to $INSTALL_DIR/backend.env"
+else
+    rm -f "$INSTALL_DIR/backend.env"
+fi
 
 echo ""
 if [ "$OS" = "linux" ]; then

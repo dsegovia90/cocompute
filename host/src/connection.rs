@@ -1,5 +1,7 @@
 use std::str::FromStr;
 
+use crate::backend::Backend;
+use crate::handlers::handle_inference_stream;
 use common::{
     helpers::{read_p2p, write_p2p},
     protocols::{
@@ -7,35 +9,33 @@ use common::{
         registry::{Capabilities, ModelInfo, RegistryRequest},
     },
 };
-use ollama_rs::Ollama;
 
-use crate::handlers::handle_inference_stream;
-
-/// Query Ollama for available models and build capabilities.
-pub(crate) async fn discover_capabilities(ollama: &Ollama) -> anyhow::Result<Capabilities> {
-    let models = ollama
-        .list_local_models()
-        .await
-        .map_err(|e| anyhow::anyhow!("failed to list ollama models: {e}"))?;
+/// Query the backend for available models and build capabilities.
+pub(crate) async fn discover_capabilities(backend: &Backend) -> anyhow::Result<Capabilities> {
+    let models = backend.list_models().await?;
 
     let model_infos: Vec<ModelInfo> = models
         .into_iter()
-        .map(|m| {
+        .map(|model| {
             let name = if cfg!(debug_assertions) {
-                format!("{}@dev", m.name)
+                format!("{model}@dev")
             } else {
-                m.name
+                model
             };
             ModelInfo {
                 name,
-                quantization: String::new(), // Ollama LocalModel doesn't expose quantization
-                vram_mb: 0,                  // Ollama doesn't expose this per-model
+                quantization: String::new(), // not exposed by the backends' model listings
+                vram_mb: 0,                  // not exposed per-model either
                 ram_mb: 0,
             }
         })
         .collect();
 
-    tracing::debug!("discovered {} models from Ollama", model_infos.len());
+    tracing::debug!(
+        "discovered {} models from {}",
+        model_infos.len(),
+        backend.label()
+    );
     for m in &model_infos {
         tracing::debug!("  - {}", m.name);
     }
@@ -65,7 +65,7 @@ pub(crate) async fn fetch_orchestrator_id(orchestrator_url: &str) -> anyhow::Res
 pub(crate) async fn connect_and_serve(
     endpoint: &iroh::Endpoint,
     orchestrator_id: &str,
-    ollama: Ollama,
+    backend: Backend,
     setup_token: Option<String>,
     host_id: String,
 ) -> anyhow::Result<()> {
@@ -78,7 +78,7 @@ pub(crate) async fn connect_and_serve(
     tracing::info!("connected to orchestrator");
 
     // Step 1: Register with capabilities
-    let capabilities = discover_capabilities(&ollama).await?;
+    let capabilities = discover_capabilities(&backend).await?;
     let mut initial_models: Vec<String> =
         capabilities.models.iter().map(|m| m.name.clone()).collect();
     initial_models.sort();
@@ -99,7 +99,7 @@ pub(crate) async fn connect_and_serve(
 
     // Step 2: Start heartbeat + model-refresh task alongside the inference loop
     let heartbeat_conn = conn.clone();
-    let heartbeat_ollama = ollama.clone();
+    let heartbeat_backend = backend.clone();
     let mut last_models = initial_models;
 
     let heartbeat_handle = tokio::spawn(async move {
@@ -112,13 +112,13 @@ pub(crate) async fn connect_and_serve(
         loop {
             interval.tick().await;
 
-            // Send heartbeat first, then check models. Model discovery calls Ollama
+            // Send heartbeat first, then check models. Model discovery calls the backend
             // which can block if a model is loading or running inference. The heartbeat
-            // keeping the QUIC connection alive must never be blocked by Ollama.
+            // keeping the QUIC connection alive must never be blocked by the backend.
             let discovery_start = std::time::Instant::now();
             let req = match tokio::time::timeout(
                 std::time::Duration::from_secs(5),
-                discover_capabilities(&heartbeat_ollama),
+                discover_capabilities(&heartbeat_backend),
             )
             .await
             {
@@ -150,7 +150,7 @@ pub(crate) async fn connect_and_serve(
                     Request::Registry(RegistryRequest::Heartbeat)
                 }
                 Err(_) => {
-                    tracing::warn!("heartbeat: model discovery timed out after 5s (Ollama busy?)");
+                    tracing::warn!("heartbeat: model discovery timed out after 5s (backend busy?)");
                     Request::Registry(RegistryRequest::Heartbeat)
                 }
             };
@@ -216,9 +216,9 @@ pub(crate) async fn connect_and_serve(
             }
         };
 
-        let ollama_clone = ollama.clone();
+        let backend_clone = backend.clone();
         tokio::spawn(async move {
-            if let Err(e) = handle_inference_stream(ollama_clone, send, recv).await {
+            if let Err(e) = handle_inference_stream(backend_clone, send, recv).await {
                 tracing::error!("inference stream error: {e:?}");
             }
         });

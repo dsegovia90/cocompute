@@ -35,6 +35,15 @@ You can be a host (share your GPU), a consumer (use the pool), or both.
 curl -sSf https://cocompute.ai/install.sh | COCOMPUTE_URL=https://cocompute.ai bash -s -- --token YOUR_TOKEN
 ```
 
+Not on Ollama? The host can also sit in front of any OpenAI-compatible server (llama.cpp, vLLM, LM Studio, Radiance and others). Point it at the server's `/v1` URL, and pass a key if the server needs one:
+
+```sh
+curl -sSf https://cocompute.ai/install.sh | COCOMPUTE_URL=https://cocompute.ai COCOMPUTE_OPENAI_API_KEY=YOUR_SERVER_KEY \
+  bash -s -- --token YOUR_TOKEN --openai-url http://localhost:8080/v1
+```
+
+The key is stored in `~/.cocompute/backend.env` (readable only by you) and never leaves the machine. Running the binary yourself, the flags are `--backend openai --openai-url URL`, with the key in `COCOMPUTE_OPENAI_API_KEY`.
+
 (Future) Reciprocity is tracked by pool-credit accounting. No tokens, no crypto.
 
 **Use the pool (no public pools yet):** sign up at [cocompute.ai/quickstart](https://cocompute.ai/quickstart), create an API key, point any OpenAI-compatible client at `https://cocompute.ai/v1/`. Two minutes if you have curl handy.
