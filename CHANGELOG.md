@@ -2,7 +2,7 @@
 
 All notable changes to cocompute will be documented in this file.
 
-## [Unreleased]
+## [0.9.0] - 2026-12-01
 
 ### Added
 - OpenAI-compatible backend for the host. `--backend openai --openai-url http://localhost:8080/v1` serves models from any server that speaks the OpenAI API (llama.cpp, vLLM, LM Studio, Radiance and others) instead of Ollama. An optional bearer key for the server is read from `COCOMPUTE_OPENAI_API_KEY` (or `--openai-api-key`). Chat, streaming, thinking, tool calls (streamed, unlike the Ollama path), images and embeddings are supported. Ollama stays the default.
