@@ -105,7 +105,7 @@ fn Hero(logged_in: bool, total_compute: String, base_url: String) -> impl IntoVi
                 "The fastest way to safely expose your local inference to the internet."
             </h1>
             <p class="mt-5 text-[#A1A1AA] text-base text-center max-w-xl leading-relaxed">
-                "Run one command and your Ollama instance (more backends coming soon) becomes an OpenAI-API-compatible endpoint, reachable from anywhere. No open ports, no reverse proxy, nothing to wire up. Your apps just point at a URL and a key."
+                "Run one command and your local model server (llama.cpp, vLLM, LM Studio, Ollama and others) becomes an OpenAI-API-compatible endpoint, reachable from anywhere. No open ports, no reverse proxy, nothing to wire up. Your apps just point at a URL and a key."
             </p>
             <div class="mt-10 flex flex-wrap items-center justify-center gap-3">
                 {if logged_in {

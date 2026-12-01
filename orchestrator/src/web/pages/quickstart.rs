@@ -47,7 +47,7 @@ fn ChooserCard(
 #[component]
 fn Quickstart(base_url: String) -> impl IntoView {
     let host_install_cmd = format!(
-        r#"curl -sSf {base_url}/install.sh | COCOMPUTE_URL={base_url} bash -s -- --token YOUR_TOKEN"#
+        r#"curl -sSf {base_url}/install.sh | COCOMPUTE_URL={base_url} bash -s -- --token YOUR_TOKEN --openai-url http://localhost:8080/v1"#
     );
     let consumer_curl = format!(
         r#"curl {base_url}/v1/chat/completions \
@@ -91,7 +91,7 @@ fn Quickstart(base_url: String) -> impl IntoView {
                             <span class="text-emerald-400 text-xs font-bold uppercase tracking-wider">"Host"</span>
                         </div>
                         <h2 class="text-white text-2xl font-bold mb-1">"Share your GPU"</h2>
-                        <p class="text-[#71717A] text-sm mb-8">"Three steps. About 5 minutes if you already have Ollama installed."</p>
+                        <p class="text-[#71717A] text-sm mb-8">"Three steps. About 5 minutes if you already have a model server running."</p>
 
                         <Step num="1" title="Sign up">
                             <p class="text-[#A1A1AA] text-sm">"Create a free account so you can manage your hosts and pools."</p>
@@ -104,11 +104,11 @@ fn Quickstart(base_url: String) -> impl IntoView {
 
                         <Step num="2" title="Install the host binary">
                             <p class="text-[#A1A1AA] text-sm">
-                                "From your dashboard, click "<span class="text-white font-medium">"Add Host"</span>" to get a one-line install command. Run it on any machine that runs Ollama:"
+                                "From your dashboard, click "<span class="text-white font-medium">"Add Host"</span>" to get a one-line install command for your setup. Run it on the machine that runs your model server:"
                             </p>
                             <CodeBlock code={host_install_cmd}/>
                             <p class="text-[#52525B] text-xs">
-                                "Works on Linux (systemd) and macOS (launchd). Runs as a background service. Anything Ollama supports works: NVIDIA, AMD, Apple Silicon, even CPU."
+                                "Works with any OpenAI-compatible server (llama.cpp, vLLM, LM Studio and others) and with Ollama. Runs as a background service on Linux (systemd) and macOS (launchd), on NVIDIA, AMD, Apple Silicon or even CPU."
                             </p>
                         </Step>
 

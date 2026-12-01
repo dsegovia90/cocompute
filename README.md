@@ -7,7 +7,7 @@
 
 Open infrastructure for cooperative LLM inference on consumer hardware.
 
-cocompute lets you share an idle GPU sitting on your home network, and use other people's GPUs through an OpenAI-compatible API. Anything that runs Ollama works (NVIDIA, AMD, Apple Silicon, CPU). NAT traversal is handled by [iroh](https://www.iroh.computer/), so no port forwarding, no router config, no public IP required.
+cocompute lets you share an idle GPU sitting on your home network, and use other people's GPUs through an OpenAI-compatible API. Anything that serves an OpenAI-compatible API works (llama.cpp, vLLM, LM Studio and others), and so does Ollama, on NVIDIA, AMD, Apple Silicon or CPU. NAT traversal is handled by [iroh](https://www.iroh.computer/), so no port forwarding, no router config, no public IP required.
 
 The protocol is open and AGPL-licensed. The same code that runs at [cocompute.ai](https://cocompute.ai) is the code in this repo. cocompute.ai is the hosted version for people who don't want to operate their own orchestrator.
 
@@ -15,7 +15,7 @@ The protocol is open and AGPL-licensed. The same code that runs at [cocompute.ai
 ┌──────────────┐                ┌────────────────────┐                ┌──────────────┐
 │ host         │  iroh / QUIC   │ orchestrator       │  HTTP / JSON   │ consumer     │
 │ (your GPU)   │◄──────────────►│ (cocompute.ai      │◄──────────────►│ (curl, SDK,  │
-│ runs Ollama  │                │  or self-hosted)   │                │  openwebui)  │
+│ model server │                │  or self-hosted)   │                │  openwebui)  │
 └──────────────┘                └────────────────────┘                └──────────────┘
 ```
 
@@ -29,20 +29,17 @@ The badges at the top of this README show real-time status and uptime for cocomp
 
 You can be a host (share your GPU), a consumer (use the pool), or both.
 
-**Share your GPU:** sign up, click "Add Host" in the dashboard for a one-line install command, run it on any machine that runs Ollama. Service installs via systemd (Linux) or launchd (macOS) and stays running in the background.
+**Share your GPU:** sign up, click "Add Host" in the dashboard for a one-line install command, run it on the machine that runs your model server. Service installs via systemd (Linux) or launchd (macOS) and stays running in the background.
+
+The host sits in front of any OpenAI-compatible server (llama.cpp, vLLM, LM Studio, Radiance and others). Point it at the server's `/v1` URL:
 
 ```sh
-curl -sSf https://cocompute.ai/install.sh | COCOMPUTE_URL=https://cocompute.ai bash -s -- --token YOUR_TOKEN
+curl -sSf https://cocompute.ai/install.sh | COCOMPUTE_URL=https://cocompute.ai bash -s -- --token YOUR_TOKEN --openai-url http://localhost:8080/v1
 ```
 
-Not on Ollama? The host can also sit in front of any OpenAI-compatible server (llama.cpp, vLLM, LM Studio, Radiance and others). Point it at the server's `/v1` URL, and pass a key if the server needs one:
+If the server needs an API key, put `COCOMPUTE_OPENAI_API_KEY=YOUR_SERVER_KEY` in front of `bash`. The key is stored in `~/.cocompute/backend.env` (readable only by you) and never leaves the machine.
 
-```sh
-curl -sSf https://cocompute.ai/install.sh | COCOMPUTE_URL=https://cocompute.ai COCOMPUTE_OPENAI_API_KEY=YOUR_SERVER_KEY \
-  bash -s -- --token YOUR_TOKEN --openai-url http://localhost:8080/v1
-```
-
-The key is stored in `~/.cocompute/backend.env` (readable only by you) and never leaves the machine. Running the binary yourself, the flags are `--backend openai --openai-url URL`, with the key in `COCOMPUTE_OPENAI_API_KEY`.
+On Ollama? Leave out `--openai-url` and the host talks to Ollama on its default port (`--ollama-url` and `--ollama-port` change where). Running the binary yourself, the flags are `--backend openai --openai-url URL`; without `--backend` it uses Ollama.
 
 (Future) Reciprocity is tracked by pool-credit accounting. No tokens, no crypto.
 
