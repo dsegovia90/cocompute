@@ -78,7 +78,13 @@ pub(crate) async fn connect_and_serve(
     tracing::info!("connected to orchestrator");
 
     // Step 1: Register with capabilities
-    let capabilities = discover_capabilities(&backend).await?;
+    // Bounded so a stalled backend cannot hold a fresh orchestrator connection open forever.
+    let capabilities = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        discover_capabilities(&backend),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("timed out listing models from the backend"))??;
     let mut initial_models: Vec<String> =
         capabilities.models.iter().map(|m| m.name.clone()).collect();
     initial_models.sort();

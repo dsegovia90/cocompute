@@ -16,8 +16,30 @@ use common::{
     },
 };
 use serde_json::{Value, json};
+use std::time::Duration;
 
 use crate::ollama::ollama_model_name;
+
+/// How long to wait for the TCP/TLS connection to the backend.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long the backend may stay silent mid-response. Generous on purpose: a long
+/// prompt can take minutes to read before the first token arrives.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+/// Total time allowed for listing models, so a stalled backend cannot hang
+/// registration or the heartbeat.
+const LIST_MODELS_TIMEOUT: Duration = Duration::from_secs(10);
+/// Largest non-streaming response body accepted (matches the wire frame limit).
+const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
+/// How much of an error body is read for the log line.
+const MAX_ERROR_BODY_BYTES: usize = 4 * 1024;
+/// Longest single server-sent event line accepted.
+const MAX_SSE_LINE_BYTES: usize = 1024 * 1024;
+/// Most tool calls accepted in one streamed response.
+const MAX_TOOL_CALLS: usize = 64;
+/// Largest accumulated arguments string for one streamed tool call.
+const MAX_TOOL_ARGUMENTS_BYTES: usize = 1024 * 1024;
+/// Longest accumulated function name for one streamed tool call.
+const MAX_TOOL_NAME_BYTES: usize = 256;
 
 /// Client for an OpenAI-compatible server.
 #[derive(Clone)]
@@ -40,12 +62,29 @@ impl std::fmt::Debug for OpenAiClient {
 impl OpenAiClient {
     /// `base_url` is the API root including the version segment,
     /// e.g. `http://localhost:8080/v1`.
-    pub(crate) fn new(base_url: &str, api_key: Option<String>) -> Self {
-        Self {
-            http: reqwest::Client::new(),
+    pub(crate) fn new(base_url: &str, api_key: Option<String>) -> anyhow::Result<Self> {
+        let http = reqwest::Client::builder()
+            .connect_timeout(CONNECT_TIMEOUT)
+            .read_timeout(IDLE_TIMEOUT)
+            // The backend URL is fixed by the operator. Following redirects would let
+            // the backend send prompts, and requests from this machine, somewhere else.
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|e| anyhow::anyhow!("failed to build backend HTTP client: {e}"))?;
+        Ok(Self {
+            http,
             base_url: normalize_base_url(base_url),
             api_key: api_key.filter(|k| !k.trim().is_empty()),
-        }
+        })
+    }
+
+    pub(crate) fn has_api_key(&self) -> bool {
+        self.api_key.is_some()
+    }
+
+    /// True when a key would be sent in clear text to a machine other than this one.
+    pub(crate) fn sends_key_over_plain_http(&self) -> bool {
+        self.has_api_key() && is_plain_http_to_remote_host(&self.base_url)
     }
 
     pub(crate) fn base_url(&self) -> &str {
@@ -69,10 +108,12 @@ impl OpenAiClient {
 
     /// List the model ids the server offers (`GET /models`).
     pub(crate) async fn list_models(&self) -> anyhow::Result<Vec<String>> {
-        let resp =
-            self.get("/models").send().await.map_err(|e| {
-                anyhow::anyhow!("failed to reach backend at {}: {e}", self.base_url)
-            })?;
+        let resp = self
+            .get("/models")
+            .timeout(LIST_MODELS_TIMEOUT)
+            .send()
+            .await
+            .map_err(|e| anyhow::anyhow!("failed to reach backend at {}: {e}", self.base_url))?;
         let body = read_json(resp, "list models").await?;
         Ok(parse_model_ids(&body))
     }
@@ -110,7 +151,7 @@ impl OpenAiClient {
     }
 
     pub(crate) async fn chat(&self, req: ChatRequest) -> anyhow::Result<Response> {
-        let body = build_chat_body(&req, false);
+        let body = build_chat_body(&req, false)?;
 
         let start = std::time::Instant::now();
         let resp = self
@@ -160,21 +201,23 @@ impl OpenAiClient {
         req: ChatRequest,
         send: &mut iroh::endpoint::SendStream,
     ) -> anyhow::Result<()> {
+        // Validate the request before announcing a stream.
+        let body = build_chat_body(&req, true)?;
+
         write_frame(send, Response::ChatStreamStart).await?;
 
         let (tx, mut rx) = tokio::sync::mpsc::channel(64);
-        let produce = self.stream_chat(req, tx);
-        let forward = async {
+        let produce = self.stream_chat(body, tx);
+        // `move` so the receiver is dropped as soon as forwarding ends.
+        let forward = async move {
             while let Some(frame) = rx.recv().await {
                 write_frame(send, frame).await?;
             }
             anyhow::Ok(())
         };
-        // If the orchestrator goes away, `forward` ends and drops the receiver,
-        // which stops `produce` at its next frame.
-        let (produced, forwarded) = tokio::join!(produce, forward);
-        forwarded?;
-        produced
+        // If the orchestrator goes away, forwarding fails and the backend request is
+        // dropped with it, so an abandoned stream stops generating.
+        run_until_first_error(produce, forward).await
     }
 
     /// Run a streaming chat completion, sending each frame on `tx` in order:
@@ -182,7 +225,7 @@ impl OpenAiClient {
     /// `Done` with the metering.
     pub(crate) async fn stream_chat(
         &self,
-        req: ChatRequest,
+        body: Value,
         tx: tokio::sync::mpsc::Sender<ChatStreamFrame>,
     ) -> anyhow::Result<()> {
         let emit = async |frame: ChatStreamFrame| {
@@ -190,8 +233,6 @@ impl OpenAiClient {
                 .await
                 .map_err(|_| anyhow::anyhow!("stream receiver closed"))
         };
-
-        let body = build_chat_body(&req, true);
 
         let start = std::time::Instant::now();
         let resp = self
@@ -218,7 +259,7 @@ impl OpenAiClient {
                 }
             };
 
-            for data in sse.push(&chunk) {
+            for data in sse.push(&chunk)? {
                 if data == "[DONE]" {
                     finished = true;
                     break 'read;
@@ -247,7 +288,7 @@ impl OpenAiClient {
                     emit(ChatStreamFrame::Thinking(thinking.to_string())).await?;
                 }
                 if let Some(calls) = delta["tool_calls"].as_array() {
-                    tools.push(calls);
+                    tools.push(calls)?;
                 }
             }
         }
@@ -275,6 +316,47 @@ pub(crate) fn normalize_base_url(base_url: &str) -> String {
     base_url.trim().trim_end_matches('/').to_string()
 }
 
+/// Drive both halves of a stream. The first error returns immediately and drops
+/// the other half, cancelling whatever it was doing.
+async fn run_until_first_error(
+    a: impl Future<Output = anyhow::Result<()>>,
+    b: impl Future<Output = anyhow::Result<()>>,
+) -> anyhow::Result<()> {
+    tokio::try_join!(a, b).map(|_| ())
+}
+
+/// True for an `http://` URL whose host is not this machine.
+pub(crate) fn is_plain_http_to_remote_host(base_url: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(base_url) else {
+        return false;
+    };
+    if url.scheme() != "http" {
+        return false;
+    }
+    match url.host_str() {
+        Some(host) => {
+            let host = host.trim_start_matches('[').trim_end_matches(']');
+            match host.parse::<std::net::IpAddr>() {
+                Ok(ip) => !ip.is_loopback(),
+                Err(_) => !host.eq_ignore_ascii_case("localhost"),
+            }
+        }
+        None => false,
+    }
+}
+
+/// Read a response body, refusing to buffer more than `limit` bytes.
+async fn read_capped(mut resp: reqwest::Response, limit: usize) -> anyhow::Result<Vec<u8>> {
+    let mut body = Vec::new();
+    while let Some(chunk) = resp.chunk().await? {
+        if body.len() + chunk.len() > limit {
+            anyhow::bail!("backend response is larger than {limit} bytes");
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
 /// Return the response if it succeeded, or an error carrying the status and
 /// the start of the body.
 async fn ensure_success(resp: reqwest::Response, what: &str) -> anyhow::Result<reqwest::Response> {
@@ -282,16 +364,25 @@ async fn ensure_success(resp: reqwest::Response, what: &str) -> anyhow::Result<r
     if status.is_success() {
         return Ok(resp);
     }
-    let body = resp.text().await.unwrap_or_default();
-    let snippet: String = body.chars().take(300).collect();
+    // Read only the start of the body: enough for a log line, never unbounded.
+    let mut resp = resp;
+    let mut body = Vec::new();
+    while body.len() < MAX_ERROR_BODY_BYTES {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => body.extend_from_slice(&chunk),
+            _ => break,
+        }
+    }
+    let snippet: String = String::from_utf8_lossy(&body).chars().take(300).collect();
     anyhow::bail!("backend {what} failed with HTTP {status}: {snippet}")
 }
 
 async fn read_json(resp: reqwest::Response, what: &str) -> anyhow::Result<Value> {
-    ensure_success(resp, what)
-        .await?
-        .json()
+    let resp = ensure_success(resp, what).await?;
+    let body = read_capped(resp, MAX_BODY_BYTES)
         .await
+        .map_err(|e| anyhow::anyhow!("backend {what} response could not be read: {e}"))?;
+    serde_json::from_slice(&body)
         .map_err(|e| anyhow::anyhow!("backend {what} returned invalid JSON: {e}"))
 }
 
@@ -322,10 +413,17 @@ fn reasoning_text(delta: &Value) -> Option<&str> {
 }
 
 /// Build the JSON body for `POST /chat/completions`.
-pub(crate) fn build_chat_body(req: &ChatRequest, stream: bool) -> Value {
+///
+/// Fails if a message carries an image that is not embedded base64 data.
+pub(crate) fn build_chat_body(req: &ChatRequest, stream: bool) -> anyhow::Result<Value> {
+    let messages = req
+        .messages
+        .iter()
+        .map(convert_message)
+        .collect::<anyhow::Result<Vec<_>>>()?;
     let mut body = json!({
         "model": ollama_model_name(&req.model),
-        "messages": req.messages.iter().map(convert_message).collect::<Vec<_>>(),
+        "messages": messages,
         "stream": stream,
     });
 
@@ -355,11 +453,11 @@ pub(crate) fn build_chat_body(req: &ChatRequest, stream: bool) -> Value {
         body["stream_options"] = json!({ "include_usage": true });
     }
 
-    body
+    Ok(body)
 }
 
 /// Convert a protocol message into an OpenAI chat message.
-pub(crate) fn convert_message(m: &ChatMessage) -> Value {
+pub(crate) fn convert_message(m: &ChatMessage) -> anyhow::Result<Value> {
     let mut msg = json!({ "role": m.role });
 
     if m.images.is_empty() {
@@ -376,7 +474,7 @@ pub(crate) fn convert_message(m: &ChatMessage) -> Value {
         }
         for image in &m.images {
             parts.push(
-                json!({ "type": "image_url", "image_url": { "url": image_data_url(image) } }),
+                json!({ "type": "image_url", "image_url": { "url": image_data_url(image)? } }),
             );
         }
         msg["content"] = Value::Array(parts);
@@ -400,13 +498,30 @@ pub(crate) fn convert_message(m: &ChatMessage) -> Value {
         msg["tool_call_id"] = json!(id);
     }
 
-    msg
+    Ok(msg)
 }
 
-/// Wrap a bare base64 image in a data URL, guessing the type from its first bytes.
-pub(crate) fn image_data_url(image: &str) -> String {
-    if image.starts_with("data:") || image.starts_with("http://") || image.starts_with("https://") {
-        return image.to_string();
+/// Turn an image from a request into a data URL for the backend.
+///
+/// Only embedded image data is accepted: bare base64, or a `data:image/...;base64,`
+/// URL. Anything else is refused, in particular `http(s)://` URLs. Requests come
+/// from remote consumers, and a backend that fetches image URLs would make those
+/// requests from inside this machine's network on their behalf.
+pub(crate) fn image_data_url(image: &str) -> anyhow::Result<String> {
+    if let Some(rest) = image.strip_prefix("data:") {
+        let payload = rest
+            .strip_prefix("image/")
+            .and_then(|r| r.split_once(";base64,"))
+            .map(|(_, payload)| payload);
+        return match payload {
+            Some(payload) if is_base64(payload) => Ok(image.to_string()),
+            _ => Err(anyhow::anyhow!(
+                "image data URL must be data:image/<type>;base64,<data>"
+            )),
+        };
+    }
+    if !is_base64(image) {
+        anyhow::bail!("images must be embedded base64 data; remote URLs are not fetched");
     }
     let mime = if image.starts_with("iVBOR") {
         "image/png"
@@ -417,7 +532,16 @@ pub(crate) fn image_data_url(image: &str) -> String {
     } else {
         "image/jpeg"
     };
-    format!("data:{mime};base64,{image}")
+    Ok(format!("data:{mime};base64,{image}"))
+}
+
+/// True for a non-empty string made only of base64 characters (standard or
+/// URL-safe alphabet, optional padding). This is what rules out URLs: `:` is
+/// not a base64 character.
+fn is_base64(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_'))
 }
 
 /// Convert protocol tool definitions into OpenAI `tools` entries.
@@ -483,14 +607,19 @@ fn arguments_string(arguments: &Value) -> String {
 #[derive(Default)]
 pub(crate) struct SseParser {
     buf: Vec<u8>,
+    /// Bytes of `buf` already searched for a newline, so a long line is not rescanned.
+    scanned: usize,
 }
 
 impl SseParser {
-    pub(crate) fn push(&mut self, chunk: &[u8]) -> Vec<String> {
+    /// Fails if a single line grows past `MAX_SSE_LINE_BYTES`.
+    pub(crate) fn push(&mut self, chunk: &[u8]) -> anyhow::Result<Vec<String>> {
         self.buf.extend_from_slice(chunk);
         let mut out = Vec::new();
-        while let Some(pos) = self.buf.iter().position(|&b| b == b'\n') {
+        while let Some(offset) = self.buf[self.scanned..].iter().position(|&b| b == b'\n') {
+            let pos = self.scanned + offset;
             let line: Vec<u8> = self.buf.drain(..=pos).collect();
+            self.scanned = 0;
             let line = String::from_utf8_lossy(&line);
             let line = line.trim_end_matches(['\r', '\n']);
             if let Some(data) = line.strip_prefix("data:") {
@@ -500,7 +629,11 @@ impl SseParser {
                 }
             }
         }
-        out
+        self.scanned = self.buf.len();
+        if self.buf.len() > MAX_SSE_LINE_BYTES {
+            anyhow::bail!("backend sent a stream line longer than {MAX_SSE_LINE_BYTES} bytes");
+        }
+        Ok(out)
     }
 }
 
@@ -519,9 +652,15 @@ struct PartialToolCall {
 }
 
 impl ToolCallAccumulator {
-    pub(crate) fn push(&mut self, deltas: &[Value]) {
+    /// Fails if the backend sends more tool calls, or larger ones, than the limits
+    /// above. The index and sizes come from the backend and are not trusted.
+    pub(crate) fn push(&mut self, deltas: &[Value]) -> anyhow::Result<()> {
         for delta in deltas {
-            let index = delta["index"].as_u64().unwrap_or(0) as usize;
+            let index = delta["index"].as_u64().unwrap_or(0);
+            if index >= MAX_TOOL_CALLS as u64 {
+                anyhow::bail!("backend sent tool call index {index}, limit is {MAX_TOOL_CALLS}");
+            }
+            let index = index as usize;
             if self.calls.len() <= index {
                 self.calls.resize_with(index + 1, PartialToolCall::default);
             }
@@ -539,7 +678,13 @@ impl ToolCallAccumulator {
                 Value::Null => {}
                 other => call.arguments.push_str(&other.to_string()),
             }
+            if call.arguments.len() > MAX_TOOL_ARGUMENTS_BYTES
+                || call.name.len() > MAX_TOOL_NAME_BYTES
+            {
+                anyhow::bail!("backend sent an oversized tool call");
+            }
         }
+        Ok(())
     }
 
     pub(crate) fn finish(self) -> Vec<ToolCall> {
@@ -602,13 +747,14 @@ mod tests {
 
     #[test]
     fn empty_api_key_is_treated_as_unset() {
-        let client = OpenAiClient::new("http://localhost:8080/v1", Some("  ".to_string()));
+        let client = OpenAiClient::new("http://localhost:8080/v1", Some("  ".to_string())).unwrap();
         assert!(client.api_key.is_none());
     }
 
     #[test]
     fn debug_output_hides_the_api_key() {
-        let client = OpenAiClient::new("http://localhost:8080/v1", Some("sk-secret".to_string()));
+        let client =
+            OpenAiClient::new("http://localhost:8080/v1", Some("sk-secret".to_string())).unwrap();
         assert!(!format!("{client:?}").contains("sk-secret"));
     }
 
@@ -631,7 +777,7 @@ mod tests {
 
     #[test]
     fn plain_message_keeps_role_and_content() {
-        let msg = convert_message(&message("system", "be brief"));
+        let msg = convert_message(&message("system", "be brief")).unwrap();
         assert_eq!(msg, json!({ "role": "system", "content": "be brief" }));
     }
 
@@ -639,7 +785,7 @@ mod tests {
     fn tool_result_message_carries_its_call_id() {
         let mut m = message("tool", "42");
         m.tool_call_id = Some("call_1".to_string());
-        let msg = convert_message(&m);
+        let msg = convert_message(&m).unwrap();
         assert_eq!(msg["role"], "tool");
         assert_eq!(msg["tool_call_id"], "call_1");
     }
@@ -655,7 +801,7 @@ mod tests {
                 arguments: "{\"city\":\"Oslo\"}".to_string(),
             },
         }];
-        let msg = convert_message(&m);
+        let msg = convert_message(&m).unwrap();
         assert!(msg["content"].is_null());
         assert_eq!(msg["tool_calls"][0]["id"], "call_1");
         assert_eq!(
@@ -668,7 +814,7 @@ mod tests {
     fn images_become_content_parts() {
         let mut m = message("user", "what is this?");
         m.images = vec!["iVBORw0KGgo".to_string()];
-        let msg = convert_message(&m);
+        let msg = convert_message(&m).unwrap();
         assert_eq!(
             msg["content"][0],
             json!({ "type": "text", "text": "what is this?" })
@@ -680,19 +826,155 @@ mod tests {
     }
 
     #[test]
-    fn image_type_is_guessed_and_urls_pass_through() {
-        assert!(image_data_url("/9j/4AAQ").starts_with("data:image/jpeg;base64,"));
-        assert!(image_data_url("R0lGODlh").starts_with("data:image/gif;base64,"));
-        assert!(image_data_url("UklGRh4A").starts_with("data:image/webp;base64,"));
+    fn image_type_is_guessed_and_data_urls_pass_through() {
+        assert!(
+            image_data_url("/9j/4AAQ")
+                .unwrap()
+                .starts_with("data:image/jpeg;base64,")
+        );
+        assert!(
+            image_data_url("R0lGODlh")
+                .unwrap()
+                .starts_with("data:image/gif;base64,")
+        );
+        assert!(
+            image_data_url("UklGRh4A")
+                .unwrap()
+                .starts_with("data:image/webp;base64,")
+        );
         assert_eq!(
-            image_data_url("data:image/png;base64,AAAA"),
+            image_data_url("data:image/png;base64,AAAA").unwrap(),
             "data:image/png;base64,AAAA"
         );
     }
 
     #[test]
+    fn remote_and_non_image_urls_are_refused() {
+        for bad in [
+            "http://192.168.1.1/admin",
+            "https://example.com/cat.png",
+            "http://169.254.169.254/latest/meta-data/",
+            "file:///etc/passwd",
+            "ftp://host/x",
+            "data:text/html;base64,PGh0bWw+",
+            "data:image/svg+xml,<svg/>",
+            "data:image/png;base64,",
+            "data:image/png;base64,http://evil",
+            "",
+            "not base64!",
+        ] {
+            assert!(image_data_url(bad).is_err(), "{bad:?} should be refused");
+        }
+    }
+
+    #[test]
+    fn a_request_with_an_image_url_is_rejected_whole() {
+        let mut m = message("user", "what is this?");
+        m.images = vec!["http://10.0.0.1/internal".to_string()];
+        assert!(build_chat_body(&request(vec![m]), true).is_err());
+    }
+
+    #[test]
+    fn key_over_plain_http_is_detected_only_for_remote_hosts() {
+        assert!(is_plain_http_to_remote_host("http://192.168.1.20:8080/v1"));
+        assert!(is_plain_http_to_remote_host("http://gpu-box:8000/v1"));
+        assert!(!is_plain_http_to_remote_host("http://localhost:8080/v1"));
+        assert!(!is_plain_http_to_remote_host("http://127.0.0.1:8080/v1"));
+        assert!(!is_plain_http_to_remote_host("http://[::1]:8080/v1"));
+        assert!(!is_plain_http_to_remote_host("https://api.example.com/v1"));
+
+        let keyed = |url: &str, key: Option<&str>| {
+            OpenAiClient::new(url, key.map(str::to_string))
+                .unwrap()
+                .sends_key_over_plain_http()
+        };
+        assert!(keyed("http://192.168.1.20:8080/v1", Some("k")));
+        assert!(!keyed("http://192.168.1.20:8080/v1", None));
+        assert!(!keyed("http://localhost:8080/v1", Some("k")));
+    }
+
+    #[tokio::test]
+    async fn a_failed_half_cancels_the_other_half_of_a_stream() {
+        // The backend half never finishes on its own; the forwarding half fails,
+        // as it does when the orchestrator disconnects.
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            run_until_first_error(std::future::pending(), async {
+                anyhow::bail!("orchestrator went away")
+            }),
+        )
+        .await
+        .expect("an abandoned stream must not hang");
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn stream_forwarding_stops_the_producer_when_the_receiver_is_gone() {
+        // Mirrors chat_stream: a producer that would run forever, and a forwarder
+        // that owns the receiver and fails on its first frame.
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<u32>(4);
+        let produce = async move {
+            loop {
+                tx.send(1)
+                    .await
+                    .map_err(|_| anyhow::anyhow!("stream receiver closed"))?;
+            }
+        };
+        let forward = async move {
+            rx.recv().await;
+            anyhow::bail!("write failed")
+        };
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            run_until_first_error(produce, forward),
+        )
+        .await
+        .expect("an abandoned stream must not hang");
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn hostile_tool_call_indices_and_sizes_are_refused() {
+        let mut acc = ToolCallAccumulator::default();
+        assert!(
+            acc.push(&[json!({ "index": 200000000u64, "function": { "name": "f" } })])
+                .is_err()
+        );
+        let mut acc = ToolCallAccumulator::default();
+        assert!(
+            acc.push(&[json!({ "index": u64::MAX, "function": { "name": "f" } })])
+                .is_err()
+        );
+        let mut acc = ToolCallAccumulator::default();
+        let big = "x".repeat(MAX_TOOL_ARGUMENTS_BYTES + 1);
+        assert!(
+            acc.push(&[json!({ "index": 0, "function": { "name": "f", "arguments": big } })])
+                .is_err()
+        );
+        let mut acc = ToolCallAccumulator::default();
+        assert!(
+            acc.push(&[json!({ "index": 63, "function": { "name": "f" } })])
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn an_endless_stream_line_is_refused() {
+        let mut sse = SseParser::default();
+        let chunk = vec![b'a'; 64 * 1024];
+        let mut failed = false;
+        for _ in 0..32 {
+            if sse.push(&chunk).is_err() {
+                failed = true;
+                break;
+            }
+        }
+        assert!(failed, "a line with no newline must not grow without limit");
+    }
+
+    #[test]
     fn chat_body_disables_thinking_unless_requested() {
-        let body = build_chat_body(&request(vec![message("user", "hi")]), false);
+        let body = build_chat_body(&request(vec![message("user", "hi")]), false).unwrap();
         assert_eq!(body["reasoning_effort"], "none");
         assert_eq!(body["stream"], false);
         assert!(body.get("stream_options").is_none());
@@ -701,7 +983,7 @@ mod tests {
         let mut req = request(vec![message("user", "hi")]);
         req.think = Some(true);
         req.temperature = Some(0.5);
-        let body = build_chat_body(&req, true);
+        let body = build_chat_body(&req, true).unwrap();
         assert!(body.get("reasoning_effort").is_none());
         assert_eq!(body["temperature"], 0.5);
         assert_eq!(body["stream_options"]["include_usage"], true);
@@ -729,16 +1011,17 @@ mod tests {
     #[test]
     fn sse_parser_handles_lines_split_across_chunks() {
         let mut sse = SseParser::default();
-        assert!(sse.push(b"data: {\"a\"").is_empty());
-        assert_eq!(sse.push(b":1}\n\ndata: [DO"), vec!["{\"a\":1}"]);
-        assert_eq!(sse.push(b"NE]\r\n"), vec!["[DONE]"]);
+        assert!(sse.push(b"data: {\"a\"").unwrap().is_empty());
+        assert_eq!(sse.push(b":1}\n\ndata: [DO").unwrap(), vec!["{\"a\":1}"]);
+        assert_eq!(sse.push(b"NE]\r\n").unwrap(), vec!["[DONE]"]);
     }
 
     #[test]
     fn sse_parser_ignores_comments_and_other_fields() {
         let mut sse = SseParser::default();
         assert_eq!(
-            sse.push(b": keep-alive\nevent: x\ndata:{\"b\":2}\n"),
+            sse.push(b": keep-alive\nevent: x\ndata:{\"b\":2}\n")
+                .unwrap(),
             vec!["{\"b\":2}"]
         );
     }
@@ -746,12 +1029,14 @@ mod tests {
     #[test]
     fn streamed_tool_calls_are_assembled_by_index() {
         let mut acc = ToolCallAccumulator::default();
-        acc.push(&[json!({ "index": 0, "id": "call_a", "function": { "name": "get_weather", "arguments": "" } })]);
-        acc.push(&[json!({ "index": 0, "function": { "arguments": "{\"city\":" } })]);
+        acc.push(&[json!({ "index": 0, "id": "call_a", "function": { "name": "get_weather", "arguments": "" } })]).unwrap();
+        acc.push(&[json!({ "index": 0, "function": { "arguments": "{\"city\":" } })])
+            .unwrap();
         acc.push(&[
             json!({ "index": 0, "function": { "arguments": "\"Oslo\"}" } }),
             json!({ "index": 1, "function": { "name": "now" } }),
-        ]);
+        ])
+        .unwrap();
         let calls = acc.finish();
         assert_eq!(calls.len(), 2);
         assert_eq!(calls[0].id, "call_a");
@@ -780,7 +1065,7 @@ mod tests {
         let model =
             std::env::var("COCOMPUTE_TEST_OPENAI_MODEL").expect("set COCOMPUTE_TEST_OPENAI_MODEL");
         let key = std::env::var("COCOMPUTE_TEST_OPENAI_API_KEY").ok();
-        (OpenAiClient::new(&url, key), model)
+        (OpenAiClient::new(&url, key).unwrap(), model)
     }
 
     fn weather_tool() -> ToolDefinition {
@@ -797,7 +1082,8 @@ mod tests {
 
     async fn collect_stream(client: &OpenAiClient, req: ChatRequest) -> Vec<ChatStreamFrame> {
         let (tx, mut rx) = tokio::sync::mpsc::channel(1024);
-        client.stream_chat(req, tx).await.expect("stream failed");
+        let body = build_chat_body(&req, true).expect("invalid request");
+        client.stream_chat(body, tx).await.expect("stream failed");
         let mut frames = Vec::new();
         while let Some(frame) = rx.recv().await {
             frames.push(frame);
@@ -818,7 +1104,7 @@ mod tests {
     async fn live_rejects_a_wrong_key_with_a_clear_error() {
         let url =
             std::env::var("COCOMPUTE_TEST_OPENAI_URL").expect("set COCOMPUTE_TEST_OPENAI_URL");
-        let client = OpenAiClient::new(&url, Some("definitely-wrong".to_string()));
+        let client = OpenAiClient::new(&url, Some("definitely-wrong".to_string())).unwrap();
         let err = client.list_models().await.unwrap_err().to_string();
         assert!(
             err.contains("HTTP 401") || err.contains("HTTP 403"),

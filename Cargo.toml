@@ -3,7 +3,7 @@ resolver = "3"
 members = ["common", "host", "orchestrator"]
 
 [workspace.package]
-version = "0.9.0"
+version = "0.9.1"
 repository = "https://github.com/dsegovia90/cocompute"
 license = "AGPL-3.0-only"
 

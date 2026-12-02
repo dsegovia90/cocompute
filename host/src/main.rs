@@ -209,20 +209,22 @@ fn build_backend(args: &Args) -> anyhow::Result<Backend> {
                 .openai_url
                 .as_deref()
                 .ok_or_else(|| anyhow::anyhow!("--openai-url is required with --backend openai"))?;
-            let client = OpenAiClient::new(url, args.openai_api_key.clone());
+            let client = OpenAiClient::new(url, args.openai_api_key.clone())?;
             tracing::info!(
                 "backend: OpenAI-compatible server at {} (api key {})",
                 client.base_url(),
-                if args
-                    .openai_api_key
-                    .as_deref()
-                    .is_some_and(|k| !k.trim().is_empty())
-                {
+                if client.has_api_key() {
                     "set"
                 } else {
                     "not set"
                 }
             );
+            if client.sends_key_over_plain_http() {
+                tracing::warn!(
+                    "the backend API key is sent unencrypted to {}. Use https, or run the host on the same machine as the server",
+                    client.base_url()
+                );
+            }
             Ok(Backend::OpenAi(client))
         }
     }
@@ -241,10 +243,10 @@ async fn maybe_update_and_reexec(orchestrator_url: &str) -> anyhow::Result<()> {
             let local = env!("CARGO_PKG_VERSION");
             tracing::info!("update available: {local} -> {new_version}. updating...");
             match perform_update(orchestrator_url).await {
-                Ok(()) => {
+                Ok(exe) => {
                     tracing::info!("update installed. restarting...");
-                    // Re-exec ourselves with the same args.
-                    let exe = std::env::current_exe()?;
+                    // Re-exec ourselves with the same args, at the path the
+                    // update was installed to.
                     let argv: Vec<String> = std::env::args().collect();
                     let err = exec::execvp(&exe, &argv);
                     anyhow::bail!("failed to restart after update: {err}");
