@@ -2,6 +2,18 @@
 
 All notable changes to cocompute will be documented in this file.
 
+## [0.9.1] - 2026-12-01
+
+### Security
+- Chat requests may only carry embedded images (`data:image/...;base64,` or bare base64). Remote image URLs are rejected by the orchestrator with an error, and by the host as a second check, so a consumer can no longer make a host's model server fetch addresses inside the host owner's network.
+- When a consumer disconnects mid-stream, the host now stops the generation on the model server instead of letting it run to the end.
+- The OpenAI backend bounds what it accepts from the model server: at most 64 tool calls per response, 1 MiB per stream line and per tool-call argument, 16 MiB per response body. Malformed tool-call indexes can no longer exhaust memory.
+- The OpenAI backend no longer follows redirects, and the host warns at startup when a server key would be sent over plain `http://` to another machine.
+
+### Fixed
+- Auto-update on Linux now restarts into the new version. The host used to look up its own path after swapping the binary, which on Linux points at the removed old file, so the restart failed with "No such file or directory" and the host exited. Hosts running under systemd recovered by being restarted; hosts started by hand stayed down.
+- Timeouts on the OpenAI backend: 10 s to connect, 15 min without data mid-response, 10 s to list models, 30 s for the first model listing at registration. A stalled model server no longer hangs the host.
+
 ## [0.9.0] - 2026-12-01
 
 ### Added

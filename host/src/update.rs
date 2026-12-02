@@ -1,3 +1,5 @@
+use std::path::{Path, PathBuf};
+
 /// Detect the current platform string for update downloads.
 pub(crate) fn current_platform() -> &'static str {
     match (std::env::consts::OS, std::env::consts::ARCH) {
@@ -53,7 +55,12 @@ const MINISIGN_PUBKEY: &str = "RWTk079UqKo+d0iStb/kLX57UVEZtKTrcGxY1Ap2yF001IQVi
 /// current executable. Refuses to install if the signature is missing,
 /// malformed, or doesn't verify — the host will keep running its current
 /// (already-trusted) binary.
-pub(crate) async fn perform_update(orchestrator_url: &str) -> anyhow::Result<()> {
+///
+/// Returns the path the new binary was installed at, which is the path to
+/// re-exec. Callers must use it instead of asking for `current_exe()` again:
+/// on Linux that reads `/proc/self/exe`, which after the swap points at the
+/// removed old binary (`cocompute-host.old (deleted)`), so exec fails.
+pub(crate) async fn perform_update(orchestrator_url: &str) -> anyhow::Result<PathBuf> {
     let platform = current_platform();
     if platform == "unknown" {
         anyhow::bail!("cannot update: unknown platform");
@@ -101,13 +108,22 @@ pub(crate) async fn perform_update(orchestrator_url: &str) -> anyhow::Result<()>
         .map_err(|e| anyhow::anyhow!("signature verification FAILED: {e}. refusing to install."))?;
     tracing::info!("signature verified.");
 
-    // Get path to current executable
+    // Resolve our own path before touching the file; see the note above.
     let current_exe = std::env::current_exe()?;
+    install_binary(&current_exe, &bytes).await?;
+
+    tracing::info!("update complete. restart to use the new version.");
+    Ok(current_exe)
+}
+
+/// Replace the executable at `current_exe` with `bytes`, rolling back if the
+/// swap fails.
+async fn install_binary(current_exe: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     let backup_path = current_exe.with_extension("old");
     let temp_path = current_exe.with_extension("new");
 
     // Write new binary to temp file
-    tokio::fs::write(&temp_path, &bytes).await?;
+    tokio::fs::write(&temp_path, bytes).await?;
 
     // Make executable
     #[cfg(unix)]
@@ -120,25 +136,50 @@ pub(crate) async fn perform_update(orchestrator_url: &str) -> anyhow::Result<()>
     if backup_path.exists() {
         tokio::fs::remove_file(&backup_path).await.ok();
     }
-    tokio::fs::rename(&current_exe, &backup_path).await?;
+    tokio::fs::rename(current_exe, &backup_path).await?;
 
-    if let Err(e) = tokio::fs::rename(&temp_path, &current_exe).await {
+    if let Err(e) = tokio::fs::rename(&temp_path, current_exe).await {
         // Rollback: restore the backup so we're not left with no binary
         tracing::error!("failed to install new binary: {e}. rolling back...");
-        tokio::fs::rename(&backup_path, &current_exe).await.ok();
+        tokio::fs::rename(&backup_path, current_exe).await.ok();
         anyhow::bail!("update failed, rolled back to previous version: {e}");
     }
 
     // Clean up backup
     tokio::fs::remove_file(&backup_path).await.ok();
-
-    tracing::info!("update complete. restart to use the new version.");
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::MINISIGN_PUBKEY;
+    use super::{MINISIGN_PUBKEY, install_binary};
+
+    #[tokio::test]
+    async fn install_binary_replaces_in_place_and_leaves_no_strays() {
+        let dir =
+            std::env::temp_dir().join(format!("cocompute-update-test-{}", std::process::id()));
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let exe = dir.join("cocompute-host");
+        tokio::fs::write(&exe, b"old").await.unwrap();
+
+        install_binary(&exe, b"new").await.unwrap();
+
+        // The path handed in is the path to re-exec: it must hold the new binary.
+        assert_eq!(tokio::fs::read(&exe).await.unwrap(), b"new");
+        assert!(!exe.with_extension("old").exists());
+        assert!(!exe.with_extension("new").exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = tokio::fs::metadata(&exe)
+                .await
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o111, 0o111);
+        }
+        tokio::fs::remove_dir_all(&dir).await.ok();
+    }
 
     #[test]
     fn embedded_pubkey_parses() {

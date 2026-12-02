@@ -157,6 +157,12 @@ where
                     ContentPart::ImageUrl { image_url } => {
                         let data = if let Some(pos) = image_url.url.find(";base64,") {
                             image_url.url[pos + 8..].to_string()
+                        } else if image_url.url.contains(':') {
+                            // Only embedded image data is relayed. A remote URL would be fetched
+                            // by the host's model server from inside the host owner's network.
+                            return Err(serde::de::Error::custom(
+                                "image_url.url must be a data: URL with base64 content; remote URLs are not fetched",
+                            ));
                         } else {
                             image_url.url
                         };
@@ -373,5 +379,39 @@ mod tests {
         assert_eq!(json["choices"][0]["delta"]["tool_calls"][0]["function"]["name"], "bash");
         // content should be absent (skip_serializing_if)
         assert!(json["choices"][0]["delta"].get("content").is_none());
+    }
+
+    fn parse_message(image_url: &str) -> Result<OpenAIChatMessageRaw, serde_json::Error> {
+        serde_json::from_value(serde_json::json!({
+            "role": "user",
+            "content": [
+                { "type": "text", "text": "what is this?" },
+                { "type": "image_url", "image_url": { "url": image_url } }
+            ]
+        }))
+    }
+
+    #[test]
+    fn embedded_images_are_accepted() {
+        let msg = parse_message("data:image/png;base64,iVBORw0KGgo")
+            .unwrap()
+            .into_chat_message();
+        assert_eq!(msg.images, vec!["iVBORw0KGgo"]);
+        let msg = parse_message("iVBORw0KGgo").unwrap().into_chat_message();
+        assert_eq!(msg.images, vec!["iVBORw0KGgo"]);
+    }
+
+    #[test]
+    fn remote_image_urls_are_rejected() {
+        // A host's model server would fetch these from inside the owner's network.
+        for url in [
+            "http://192.168.1.1/admin",
+            "https://example.com/cat.png",
+            "http://169.254.169.254/latest/meta-data/",
+            "file:///etc/passwd",
+            "data:image/svg+xml,<svg/>",
+        ] {
+            assert!(parse_message(url).is_err(), "{url:?} should be rejected");
+        }
     }
 }
